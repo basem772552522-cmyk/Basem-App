@@ -3,10 +3,13 @@ import axios from 'axios';
 import { Card, CardContent, CardHeader, CardTitle } from './components/ui/card';
 import { Input } from './components/ui/input';
 import { Button } from './components/ui/button';
-import { Badge } from './components/ui/badge';
 import { Avatar, AvatarFallback } from './components/ui/avatar';
-import { Search, MessageCircle, Send, MoreVertical, User, LogOut, X, Users, Upload, Download } from 'lucide-react';
-import ContactsSync from './ContactsSync';
+import { Search, MessageCircle, Send, MoreVertical, User, LogOut, X, Users, Upload, Download, Trash2 } from 'lucide-react';
+import useWebSocket from './hooks/useWebSocket';
+import AuthForm from './components/AuthForm';
+import ChatList from './components/ChatList';
+import ChatView from './components/ChatView';
+
 
 const API = `${process.env.REACT_APP_BACKEND_URL || 'http://localhost:8001'}/api`;
 
@@ -43,7 +46,72 @@ function App() {
   const [currentView, setCurrentView] = useState('chats'); // 'chats' أو 'chat'
   
   const messagesEndRef = useRef(null);
-  const contactsSync = useRef(null);
+  const typingTimeoutRef = useRef(null);
+  const { lastMessage, sendMessage: sendWsMessage } = useWebSocket(user?.id);
+
+  // Handle incoming WebSocket messages
+  useEffect(() => {
+    if (lastMessage) {
+      const { type, ...data } = lastMessage;
+
+      switch (type) {
+        case 'new_message':
+          if (data.message) {
+            loadChats(); // Update chat list for notifications
+            if (data.message.chat_id === selectedChat?.id) {
+              setMessages(prevMessages => [...prevMessages, data.message]);
+              setMessageCache(prev => ({
+                ...prev,
+                [data.message.chat_id]: [...(prev[data.message.chat_id] || []), data.message]
+              }));
+            }
+          }
+          break;
+        case 'message_sent':
+          if (data.message) {
+            setMessages(prevMessages =>
+              prevMessages.map(msg =>
+                msg.id.toString().startsWith('temp-') && msg.content === data.message.content
+                ? data.message
+                : msg
+              )
+            );
+            loadChats();
+          }
+          break;
+        case 'message_read':
+          if (data.chat_id === selectedChat?.id) {
+            setMessages(prevMessages =>
+              prevMessages.map(msg =>
+                msg.id === data.message_id ? { ...msg, status: 'read' } : msg
+              )
+            );
+          }
+          break;
+        case 'message_deleted':
+          if (data.chat_id === selectedChat?.id) {
+            setMessages(prev => prev.filter(m => m.id !== data.message_id));
+          }
+          break;
+        case 'typing':
+          setTypingUsers(prev => {
+            const newTypingUsers = { ...prev };
+            if (!newTypingUsers[data.chat_id]) {
+              newTypingUsers[data.chat_id] = {};
+            }
+            if (data.is_typing) {
+              newTypingUsers[data.chat_id][data.user_id] = Date.now();
+            } else {
+              delete newTypingUsers[data.chat_id][data.user_id];
+            }
+            return newTypingUsers;
+          });
+          break;
+        default:
+          break;
+      }
+    }
+  }, [lastMessage, selectedChat?.id]);
 
   // تحميل جهات الاتصال المحفوظة عند بدء التطبيق
   useEffect(() => {
@@ -638,79 +706,35 @@ function App() {
   const sendMessage = async () => {
     if (!newMessage.trim() || !selectedChat) return;
 
-    // تنظيف الرسالة من المحتوى الضار
     const cleanMessage = sanitizeMessage(newMessage.trim());
     if (!cleanMessage) {
       alert('الرسالة تحتوي على محتوى غير مسموح');
       return;
     }
-
-    // التحقق من طول الرسالة
     if (cleanMessage.length > 1000) {
       alert('الرسالة طويلة جداً. الحد الأقصى 1000 حرف');
       return;
     }
 
+    const tempId = 'temp-' + Date.now();
     const tempMessage = {
-      id: 'temp-' + Date.now(),
-      content: cleanMessage,
+      id: tempId,
+      chat_id: selectedChat.id,
       sender_id: user.id,
+      content: cleanMessage,
       timestamp: new Date().toISOString(),
       status: 'sending'
     };
 
-    // إضافة مؤقتة للرسالة في الواجهة
-    const updatedMessages = [...messages, tempMessage];
-    setMessages(updatedMessages);
-    
-    // تحديث الـ cache
-    setMessageCache(prev => ({
-      ...prev,
-      [selectedChat.id]: updatedMessages
-    }));
-
-    const messageContent = cleanMessage;
+    setMessages(prev => [...prev, tempMessage]);
     setNewMessage('');
+    setMessageDrafts(prev => ({ ...prev, [selectedChat.id]: '' }));
 
-    // مسح المسودة
-    if (selectedChat) {
-      setMessageDrafts(prev => ({
-        ...prev,
-        [selectedChat.id]: ''
-      }));
-    }
-
-    try {
-      const response = await axios.post(`${API}/messages`, {
-        chat_id: selectedChat.id,
-        content: messageContent
-      });
-      
-      // استبدال الرسالة المؤقتة بالرسالة الحقيقية
-      const finalMessages = updatedMessages.map(msg => 
-        msg.id === tempMessage.id ? response.data : msg
-      );
-      
-      setMessages(finalMessages);
-      
-      // تحديث الـ cache
-      setMessageCache(prev => ({
-        ...prev,
-        [selectedChat.id]: finalMessages
-      }));
-      
-      loadChats(); // تحديث قائمة المحادثات
-    } catch (error) {
-      console.error('Failed to send message:', error);
-      // إزالة الرسالة المؤقتة في حالة الخطأ
-      setMessages(messages);
-      setMessageCache(prev => ({
-        ...prev,
-        [selectedChat.id]: messages
-      }));
-      setNewMessage(messageContent); // إرجاع النص
-      alert('فشل في إرسال الرسالة. يرجى المحاولة مرة أخرى.');
-    }
+    sendWsMessage({
+      type: 'send_message',
+      chat_id: selectedChat.id,
+      content: cleanMessage,
+    });
   };
 
   const searchUsers = async (query = null) => {
@@ -1055,116 +1079,7 @@ function App() {
     }
   }, [messages]);
 
-  // نظام الإشعارات الفورية مع الصوت والتحسينات
-  useEffect(() => {
-    let intervalId = null;
-    let lastMessageCount = messages.length;
-    
-    if (selectedChat && user) {
-      const checkForNewMessages = async () => {
-        try {
-          const response = await axios.get(`${API}/chats/${selectedChat.id}/messages`);
-          const newMessages = response.data;
-          
-          // التحقق من وجود رسائل جديدة
-          if (newMessages.length > lastMessageCount) {
-            const latestMessage = newMessages[newMessages.length - 1];
-            
-            // تحديث حالة الرسائل الجديدة إلى delivered إذا لم تكن من المستخدم الحالي
-            const newUndeliveredMessages = newMessages.filter(msg => 
-              msg.sender_id !== user.id && msg.status === 'sent'
-            );
-            
-            if (newUndeliveredMessages.length > 0) {
-              const messageIds = newUndeliveredMessages.map(msg => msg.id);
-              updateMessageStatus(messageIds, 'delivered');
-            }
-            
-            // تشغيل الصوت فقط إذا كانت الرسالة من مستخدم آخر
-            if (latestMessage.sender_id !== user.id) {
-              // تشغيل صوت الإشعار
-              try {
-                const audioContext = new (window.AudioContext || window.webkitAudioContext)();
-                const oscillator = audioContext.createOscillator();
-                const gainNode = audioContext.createGain();
-                
-                oscillator.connect(gainNode);
-                gainNode.connect(audioContext.destination);
-                
-                oscillator.frequency.setValueAtTime(800, audioContext.currentTime);
-                oscillator.type = 'sine';
-                
-                gainNode.gain.setValueAtTime(0.1, audioContext.currentTime);
-                gainNode.gain.exponentialRampToValueAtTime(0.01, audioContext.currentTime + 0.3);
-                
-                oscillator.start(audioContext.currentTime);
-                oscillator.stop(audioContext.currentTime + 0.3);
-              } catch (error) {
-                console.log('تعذر تشغيل الصوت:', error);
-              }
-              
-              // إشعار المتصفح
-              if ('Notification' in window && Notification.permission === 'granted') {
-                const notification = new Notification('رسالة جديدة في BasemApp', {
-                  body: `${selectedChat.other_user?.username}: ${latestMessage.content}`,
-                  icon: '/favicon.ico',
-                  tag: 'new-message'
-                });
-                
-                // إغلاق الإشعار تلقائياً بعد 4 ثوان
-                setTimeout(() => notification.close(), 4000);
-                
-                // التركيز على التطبيق عند النقر
-                notification.onclick = () => {
-                  window.focus();
-                  notification.close();
-                };
-              }
-            }
-            
-            // تحديث الرسائل والـ cache مع تحديث فوري للعلامات الزرقاء
-            const updatedMessages = newMessages.map(msg => {
-              // إذا كانت الرسالة من مستخدم آخر والمحادثة مفتوحة، اجعلها مقروءة فوراً
-              if (msg.sender_id !== user.id && selectedChat) {
-                return { ...msg, status: 'read' };
-              }
-              return msg;
-            });
-            
-            setMessages(updatedMessages);
-            setMessageCache(prev => ({
-              ...prev,
-              [selectedChat.id]: updatedMessages
-            }));
-            
-            // تحديث قاعدة البيانات للرسائل المقروءة فوراً
-            const instantReadMessages = updatedMessages.filter(msg => 
-              msg.sender_id !== user.id && msg.status === 'read' && 
-              newMessages.find(newMsg => newMsg.id === msg.id && newMsg.status !== 'read')
-            );
-            
-            if (instantReadMessages.length > 0) {
-              const messageIds = instantReadMessages.map(msg => msg.id);
-              updateMessageStatus(messageIds, 'read');
-            }
-            
-            lastMessageCount = newMessages.length;
-          }
-        } catch (error) {
-          console.error('خطأ في تحديث الرسائل:', error);
-        }
-      };
-
-      // بدء polling كل 5 ثوان (محسّن من 3 ثوان للأداء)
-      intervalId = setInterval(checkForNewMessages, 5000);
-    }
-
-    return () => {
-      if (intervalId) {
-        clearInterval(intervalId);
-      }
-    };
-  }, [selectedChat, user]);
+  // The original polling useEffect is now removed and replaced by the WebSocket handler.
 
   // تحديث عدد الرسائل عند تغيير المحادثة
   useEffect(() => {
@@ -1314,56 +1229,18 @@ function App() {
   // Authentication screen
   if (!user) {
     return (
-      <div className="min-h-screen bg-gray-50 flex items-center justify-center px-4 py-8" dir="rtl">
-        <Card className="w-full max-w-sm sm:max-w-md lg:max-w-lg login-card">
-          <CardHeader className="text-center">
-            <CardTitle className="text-xl sm:text-2xl lg:text-3xl font-bold text-emerald-600 mb-2 login-title">
-              BasemApp
-            </CardTitle>
-            <p className="text-sm sm:text-base text-gray-600">
-              {isLogin ? 'تسجيل الدخول' : 'إنشاء حساب جديد'}
-            </p>
-          </CardHeader>
-          <CardContent className="space-y-3 sm:space-y-4">
-            {!isLogin && (
-              <Input
-                type="text"
-                placeholder="اسم المستخدم"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                className="text-right form-input h-10 sm:h-12"
-              />
-            )}
-            <Input
-              type="email"
-              placeholder="البريد الإلكتروني"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              className="text-right form-input h-10 sm:h-12"
-            />
-            <Input
-              type="password"
-              placeholder="كلمة المرور"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="text-right form-input h-10 sm:h-12"
-            />
-            <Button
-              onClick={isLogin ? login : register}
-              className="w-full bg-emerald-600 hover:bg-emerald-700 h-10 sm:h-12 text-sm sm:text-base mobile-button"
-            >
-              {isLogin ? 'تسجيل الدخول' : 'إنشاء الحساب'}
-            </Button>
-            <Button
-              variant="ghost"
-              onClick={() => setIsLogin(!isLogin)}
-              className="w-full text-sm sm:text-base"
-            >
-              {isLogin ? 'إنشاء حساب جديد' : 'لديك حساب؟ سجل الدخول'}
-            </Button>
-          </CardContent>
-        </Card>
-      </div>
+      <AuthForm
+        isLogin={isLogin}
+        email={email}
+        setEmail={setEmail}
+        password={password}
+        setPassword={setPassword}
+        username={username}
+        setUsername={setUsername}
+        handleLogin={login}
+        handleRegister={register}
+        setIsLogin={setIsLogin}
+      />
     );
   }
 
